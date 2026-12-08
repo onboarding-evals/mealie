@@ -1,0 +1,75 @@
+# Buildkite CI for Mealie.
+# Each step runs on one Linux agent and installs its own pinned toolchain
+# from mise.toml. The steps run in parallel.
+agents:
+  queue: "linux-large"
+
+steps:
+  # Rank 1: tests that need only the code.
+  - label: ":python: backend tests (sqlite)"
+    key: "backend-test-sqlite"
+    command: |
+      source .buildkite/setup.sh python uv
+      sudo apt-get update
+      sudo apt-get install -y libsasl2-dev libldap2-dev libssl-dev
+      uv sync --group dev
+      mise run py:test
+    cache:
+      paths:
+        - ".venv"
+      name: "backend-venv"
+
+  - label: ":vue: frontend tests"
+    key: "frontend-test"
+    command: |
+      source .buildkite/setup.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm nuxt prepare
+      pnpm test:ci
+    cache:
+      paths:
+        - "frontend/node_modules"
+      name: "frontend-node-modules"
+
+  # Rank 2: type checking.
+  - label: ":python: backend typecheck (mypy)"
+    key: "backend-mypy"
+    command: |
+      source .buildkite/setup.sh python uv
+      sudo apt-get update
+      sudo apt-get install -y libsasl2-dev libldap2-dev libssl-dev
+      uv sync --group dev
+      mise run py:mypy
+    cache:
+      paths:
+        - ".venv"
+      name: "backend-venv-mypy"
+
+  # Rank 3: lint and format.
+  - label: ":python: backend lint (ruff)"
+    key: "backend-lint"
+    command: |
+      source .buildkite/setup.sh python uv
+      sudo apt-get update
+      sudo apt-get install -y libsasl2-dev libldap2-dev libssl-dev
+      uv sync --group dev
+      uv run ruff check .
+      uv run ruff format --check .
+    cache:
+      paths:
+        - ".venv"
+      name: "backend-venv-lint"
+
+  - label: ":eslint: frontend lint"
+    key: "frontend-lint"
+    command: |
+      source .buildkite/setup.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm nuxt prepare
+      pnpm lint --max-warnings=0
+    cache:
+      paths:
+        - "frontend/node_modules"
+      name: "frontend-node-modules-lint"

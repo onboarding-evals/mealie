@@ -5,6 +5,11 @@ set -euo pipefail
 
 export PLAYWRIGHT_BROWSERS_PATH=/opt/pw
 export PLAYWRIGHT_HTML_OPEN=never
+# The project's playwright.config.ts enables retries (2) and a single worker
+# only when CI is set - the same behaviour it relies on in GitHub Actions. The
+# non-root wrapper (as-ci.sh) uses an env allowlist that drops CI, so set it
+# here, otherwise flaky UI timing (e.g. ldap login) fails with 0 retries.
+export CI=true
 
 cd tests/e2e
 echo "--- :playwright: running e2e tests"

@@ -126,39 +126,33 @@ steps:
   # (the "publish"/upload parts of the project's CI are dropped; the work is
   # kept: the wheel is built and the image is scanned but not pushed).
   # ---------------------------------------------------------------------------
+  #
+  # Note: the hosted agents' artifact store is unavailable here (artifact
+  # upload fails with "connection refused" to the local proxy), so steps do not
+  # publish Buildkite artifacts. This also matches the brief: keep the work,
+  # drop the upload. Each step that needs the built package rebuilds it locally.
   - label: ":package: build python package (wheel)"
     key: "package-build"
     timeout_in_minutes: 30
     agents:
       queue: "linux-medium"
-    artifact_paths:
-      - "dist/**/*"
     command: |
       source .buildkite/bootstrap.sh node pnpm python uv
-      cd frontend
-      pnpm install --prefer-offline
-      pnpm generate
-      cd ..
-      rm -rf mealie/frontend
-      cp -a frontend/dist mealie/frontend
-      echo '__version__ = "ci"' > mealie/__init__.py
-      SKIP_PACKAGE_DEPS=true mise run py:package
+      bash .buildkite/build-package.sh
 
   - label: ":trivy: container build & scan"
     key: "trivy"
-    depends_on: "package-build"
     timeout_in_minutes: 40
     agents:
       queue: "linux-medium"
-    artifact_paths:
-      - "trivy-results.sarif"
     command: |
-      buildkite-agent artifact download "dist/**/*" .
+      source .buildkite/bootstrap.sh node pnpm python uv
+      bash .buildkite/build-package.sh
       docker build -t mealie --file ./docker/Dockerfile --build-context packages=dist .
       echo "--- :trivy: installing trivy"
       curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
       export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
-      echo "--- :trivy: scanning image (report kept as artifact, not uploaded)"
+      echo "--- :trivy: scanning image (report written locally, not uploaded)"
       trivy image --ignore-unfixed --format sarif --output trivy-results.sarif mealie
 
   # ---------------------------------------------------------------------------
@@ -166,13 +160,12 @@ steps:
   # ---------------------------------------------------------------------------
   - label: ":playwright: e2e tests"
     key: "e2e"
-    depends_on: "package-build"
     timeout_in_minutes: 60
     agents:
       queue: "linux-medium"
     command: |
-      source .buildkite/bootstrap.sh node pnpm
-      buildkite-agent artifact download "dist/**/*" .
+      source .buildkite/bootstrap.sh node pnpm python uv
+      bash .buildkite/build-package.sh
       bash .buildkite/e2e-up.sh
       cd tests/e2e
       pnpm install

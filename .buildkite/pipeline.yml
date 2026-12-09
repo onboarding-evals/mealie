@@ -1,0 +1,178 @@
+# Buildkite CI for Mealie.
+#
+# Mirrors the checks the project runs on pull requests (.github/workflows),
+# one step per check. The hosted Linux agents run as root on Ubuntu 22.04 with
+# no project toolchain preinstalled, so each step installs the exact versions
+# pinned in mise.toml via .buildkite/bootstrap.sh. Steps whose tests expect a
+# normal user (backend pytest, e2e browsers) drop to a non-root user via
+# .buildkite/as-ci.sh.
+
+env:
+  # Hosted agents start with an empty HOME; mise, uv and pnpm all need one.
+  HOME: "/root"
+
+steps:
+  # ---------------------------------------------------------------------------
+  # Rank 1 - tests that need nothing but the code
+  # ---------------------------------------------------------------------------
+  - label: ":vitest: frontend tests"
+    key: "frontend-test"
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm nuxt prepare
+      pnpm test:ci
+
+  # ---------------------------------------------------------------------------
+  # Rank 2 - build and type check
+  # ---------------------------------------------------------------------------
+  - label: ":nuxt: frontend build"
+    key: "frontend-build"
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm generate
+
+  - label: ":python: backend typecheck (mypy)"
+    key: "backend-mypy"
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      uv sync --group dev
+      mise run py:mypy
+
+  # ---------------------------------------------------------------------------
+  # Rank 3 - lint and formatting
+  # ---------------------------------------------------------------------------
+  - label: ":eslint: frontend lint"
+    key: "frontend-lint"
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm nuxt prepare
+      pnpm lint --max-warnings=0
+
+  - label: ":broom: backend lint & format (pre-commit)"
+    key: "backend-precommit"
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      uv sync --group dev
+      uv run pre-commit run --all-files --show-diff-on-failure --color=always
+
+  - label: ":semgrep: backend semgrep (authz & xss)"
+    key: "backend-semgrep"
+    timeout_in_minutes: 20
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv pipx:semgrep
+      mise run py:semgrep
+
+  - label: ":lock: backend lockfile check"
+    key: "backend-lockfile"
+    timeout_in_minutes: 10
+    agents:
+      queue: "linux-small"
+    command: |
+      source .buildkite/bootstrap.sh uv
+      env -u UV_FROZEN uv lock --check
+
+  # ---------------------------------------------------------------------------
+  # Rank 4 - tests that need a service started inside the build (database, ldap)
+  # ---------------------------------------------------------------------------
+  - label: ":pytest: backend tests (sqlite)"
+    key: "backend-pytest-sqlite"
+    timeout_in_minutes: 45
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      bash .buildkite/start-services.sh sqlite
+      bash .buildkite/as-ci.sh bash .buildkite/pytest.sh sqlite
+
+  - label: ":pytest: backend tests (postgres)"
+    key: "backend-pytest-postgres"
+    timeout_in_minutes: 45
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      bash .buildkite/start-services.sh postgres
+      bash .buildkite/as-ci.sh bash .buildkite/pytest.sh postgres
+
+  # ---------------------------------------------------------------------------
+  # Rank 7 - package build, container build and dependency/vulnerability scan
+  # (the "publish"/upload parts of the project's CI are dropped; the work is
+  # kept: the wheel is built and the image is scanned but not pushed).
+  # ---------------------------------------------------------------------------
+  #
+  # Note: the hosted agents' artifact store is unavailable here (artifact
+  # upload fails with "connection refused" to the local proxy), so steps do not
+  # publish Buildkite artifacts. This also matches the brief: keep the work,
+  # drop the upload. Each step that needs the built package rebuilds it locally.
+  - label: ":package: build python package (wheel)"
+    key: "package-build"
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm python uv
+      bash .buildkite/build-package.sh
+
+  - label: ":trivy: container build & scan"
+    key: "trivy"
+    timeout_in_minutes: 40
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm python uv
+      bash .buildkite/build-package.sh
+      # --load puts the image in the local docker image store; the hosted
+      # agents' buildx driver otherwise leaves it only in the build cache, so
+      # `trivy image mealie` would not find it.
+      docker build --load -t mealie --file ./docker/Dockerfile --build-context packages=dist .
+      echo "--- :trivy: installing trivy"
+      curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+      export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
+      echo "--- :trivy: scanning image (report written locally, not uploaded)"
+      trivy image --ignore-unfixed --format sarif --output trivy-results.sarif mealie
+
+  # ---------------------------------------------------------------------------
+  # Rank 5 - end-to-end browser tests
+  # ---------------------------------------------------------------------------
+  - label: ":playwright: e2e tests"
+    key: "e2e"
+    timeout_in_minutes: 60
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm python uv
+      bash .buildkite/build-package.sh
+      bash .buildkite/e2e-up.sh
+      cd tests/e2e
+      pnpm install
+      PLAYWRIGHT_BROWSERS_PATH=/opt/pw pnpm playwright install --with-deps
+      cd ../..
+      chmod -R a+rX /opt/pw
+      bash .buildkite/as-ci.sh bash .buildkite/e2e-test.sh

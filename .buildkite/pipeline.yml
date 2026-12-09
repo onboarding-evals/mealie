@@ -1,0 +1,95 @@
+# Buildkite CI for Mealie.
+#
+# Mirrors the checks the project runs on pull requests (.github/workflows),
+# one step per check. The hosted Linux agents run as root on Ubuntu 22.04 with
+# no project toolchain preinstalled, so each step installs the exact versions
+# pinned in mise.toml via .buildkite/bootstrap.sh.
+
+env:
+  # Hosted agents start with an empty HOME; mise, uv and pnpm all need one.
+  HOME: "/root"
+
+steps:
+  # ---------------------------------------------------------------------------
+  # Rank 1 - tests that need nothing but the code
+  # ---------------------------------------------------------------------------
+  - label: ":vitest: frontend tests"
+    key: "frontend-test"
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm nuxt prepare
+      pnpm test:ci
+
+  # ---------------------------------------------------------------------------
+  # Rank 2 - build and type check
+  # ---------------------------------------------------------------------------
+  - label: ":nuxt: frontend build"
+    key: "frontend-build"
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm generate
+
+  - label: ":python: backend typecheck (mypy)"
+    key: "backend-mypy"
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      uv sync --group dev
+      mise run py:mypy
+
+  # ---------------------------------------------------------------------------
+  # Rank 3 - lint and formatting
+  # ---------------------------------------------------------------------------
+  - label: ":eslint: frontend lint"
+    key: "frontend-lint"
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm nuxt prepare
+      pnpm lint --max-warnings=0
+
+  - label: ":broom: backend lint & format (pre-commit)"
+    key: "backend-precommit"
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      uv sync --group dev
+      uv run pre-commit run --all-files --show-diff-on-failure --color=always
+
+  - label: ":semgrep: backend semgrep (authz & xss)"
+    key: "backend-semgrep"
+    timeout_in_minutes: 20
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv pipx:semgrep
+      mise run py:semgrep
+
+  - label: ":lock: backend lockfile check"
+    key: "backend-lockfile"
+    timeout_in_minutes: 10
+    agents:
+      queue: "linux-small"
+    command: |
+      source .buildkite/bootstrap.sh uv
+      env -u UV_FROZEN uv lock --check

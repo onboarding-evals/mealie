@@ -3,7 +3,9 @@
 # Mirrors the checks the project runs on pull requests (.github/workflows),
 # one step per check. The hosted Linux agents run as root on Ubuntu 22.04 with
 # no project toolchain preinstalled, so each step installs the exact versions
-# pinned in mise.toml via .buildkite/bootstrap.sh.
+# pinned in mise.toml via .buildkite/bootstrap.sh. Steps whose tests expect a
+# normal user (backend pytest, e2e browsers) drop to a non-root user via
+# .buildkite/as-ci.sh.
 
 env:
   # Hosted agents start with an empty HOME; mise, uv and pnpm all need one.
@@ -93,3 +95,88 @@ steps:
     command: |
       source .buildkite/bootstrap.sh uv
       env -u UV_FROZEN uv lock --check
+
+  # ---------------------------------------------------------------------------
+  # Rank 4 - tests that need a service started inside the build (database, ldap)
+  # ---------------------------------------------------------------------------
+  - label: ":pytest: backend tests (sqlite)"
+    key: "backend-pytest-sqlite"
+    timeout_in_minutes: 45
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      bash .buildkite/start-services.sh sqlite
+      bash .buildkite/as-ci.sh bash .buildkite/pytest.sh sqlite
+
+  - label: ":pytest: backend tests (postgres)"
+    key: "backend-pytest-postgres"
+    timeout_in_minutes: 45
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh python uv
+      source .buildkite/apt-backend.sh
+      bash .buildkite/start-services.sh postgres
+      bash .buildkite/as-ci.sh bash .buildkite/pytest.sh postgres
+
+  # ---------------------------------------------------------------------------
+  # Rank 7 - package build, container build and dependency/vulnerability scan
+  # (the "publish"/upload parts of the project's CI are dropped; the work is
+  # kept: the wheel is built and the image is scanned but not pushed).
+  # ---------------------------------------------------------------------------
+  - label: ":package: build python package (wheel)"
+    key: "package-build"
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+    artifact_paths:
+      - "dist/**/*"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm python uv
+      cd frontend
+      pnpm install --prefer-offline
+      pnpm generate
+      cd ..
+      rm -rf mealie/frontend
+      cp -a frontend/dist mealie/frontend
+      echo '__version__ = "ci"' > mealie/__init__.py
+      SKIP_PACKAGE_DEPS=true mise run py:package
+
+  - label: ":trivy: container build & scan"
+    key: "trivy"
+    depends_on: "package-build"
+    timeout_in_minutes: 40
+    agents:
+      queue: "linux-medium"
+    artifact_paths:
+      - "trivy-results.sarif"
+    command: |
+      buildkite-agent artifact download "dist/**/*" .
+      docker build -t mealie --file ./docker/Dockerfile --build-context packages=dist .
+      echo "--- :trivy: installing trivy"
+      curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+      export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
+      echo "--- :trivy: scanning image (report kept as artifact, not uploaded)"
+      trivy image --ignore-unfixed --format sarif --output trivy-results.sarif mealie
+
+  # ---------------------------------------------------------------------------
+  # Rank 5 - end-to-end browser tests
+  # ---------------------------------------------------------------------------
+  - label: ":playwright: e2e tests"
+    key: "e2e"
+    depends_on: "package-build"
+    timeout_in_minutes: 60
+    agents:
+      queue: "linux-medium"
+    command: |
+      source .buildkite/bootstrap.sh node pnpm
+      buildkite-agent artifact download "dist/**/*" .
+      bash .buildkite/e2e-up.sh
+      cd tests/e2e
+      pnpm install
+      PLAYWRIGHT_BROWSERS_PATH=/opt/pw pnpm playwright install --with-deps
+      cd ../..
+      chmod -R a+rX /opt/pw
+      bash .buildkite/as-ci.sh bash .buildkite/e2e-test.sh
